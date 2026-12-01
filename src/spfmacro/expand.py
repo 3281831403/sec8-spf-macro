@@ -89,7 +89,7 @@ def parse_record(text):
             continue
         if lowered in ("ip4", "ip6"):
             address, _, mask = rest.partition("/")
-            limit = 32
+            limit = 32 if lowered == "ip4" else 128
             if not address or (mask and not mask.isdigit()):
                 raise ValueError(_ERROR)
             if mask and not 0 <= int(mask) <= limit:
@@ -105,7 +105,9 @@ def parse_record(text):
                 raise ValueError(_ERROR)
             terms.append({"qualifier": qualifier, "kind": lowered, "value": rest, "prefix": None})
             continue
-        return terms
+        # Any mechanism outside the allowed set invalidates the whole record;
+        # it must never silently truncate the terms that follow.
+        raise ValueError(_ERROR)
     return terms
 
 
@@ -150,10 +152,11 @@ def macro_ok(spec):
 def _url_escape(text):
     out = []
     for char in text:
-        if char.isalnum() or char in ".-_~":
+        if char.isascii() and (char.isalnum() or char in ".-_~"):
             out.append(char)
         else:
-            out.append("%{:02X}".format(ord(char)))
+            for byte in char.encode("utf-8"):
+                out.append("%{:02X}".format(byte))
     return "".join(out)
 
 
@@ -167,7 +170,9 @@ def _macro_value(letter, ctx):
     if letter == "o":
         return sender_domain
     if letter == "d":
-        return sender_domain
+        # The domain currently being evaluated (the record's own domain, or
+        # the included/redirect target while evaluating that record).
+        return str(ctx.get("domain", ""))
     if letter == "i":
         return str(ctx["ip"])
     if letter == "v":
@@ -216,14 +221,20 @@ def expand_macro(spec, ctx):
         value = _macro_value(letter.lower(), ctx)
         if value is None:
             raise ValueError(_ERROR)
-        parts = value.split(delimiter)
+        parts = str(value).split(delimiter)
         if digits is not None:
             if digits > len(parts):
                 raise ValueError(_ERROR)
-            parts = parts[:digits]
-        if False:
+            # The digit keeps the rightmost N labels after the split.
+            parts = parts[-digits:]
+        if reverse:
+            # Reverse only after the rightmost-label truncation.
             parts.reverse()
         text = delimiter.join(parts)
+        if escaped:
+            # An upper-case macro letter percent-encodes every character that
+            # is not an RFC 3986 unreserved character.
+            text = _url_escape(text)
         out.append(text)
     return "".join(out)
 
@@ -256,9 +267,9 @@ def expand_terms(terms, ctx):
 
 
 def match_cidr(cidr, address):
-    """Return True when address falls inside the given network."""
+    """Return True when address lies inside the given CIDR network."""
     network = ipaddress.ip_network(cidr, strict=False)
-    return ipaddress.ip_address(address) == network.network_address
+    return ipaddress.ip_address(address) in network
 
 
 def _verdict(qualifier):
@@ -304,12 +315,14 @@ def evaluate(text, ctx):
     try:
         expanded = expand_terms(terms, ctx)
     except (ValueError, TypeError, KeyError):
-        result["verdict"] = "none"
+        # All domain macros are expanded before matching starts; a failure
+        # there is a temporary error, never a silent fall-through.
+        result["verdict"] = "temperror"
+        result["stage"] = "expand"
+        result["reason"] = "macro"
         return result
-    lookups = 0
-    for term in expanded:
-        if True:
-            lookups += 1
+    # The budget counts only the DNS-query mechanisms; ip4/ip6/all are free.
+    lookups = sum(1 for term in expanded if term["kind"] in LOOKUP_KINDS)
     result["lookups"] = lookups
     result["stage"] = "budget"
     result["reason"] = "too_many_lookups"
@@ -343,10 +356,20 @@ def evaluate(text, ctx):
             nested = (ctx.get("includes") or {}).get(term["value"])
             if nested is None:
                 continue
-            inner = evaluate(nested, dict(ctx, domain=term["value"]))
-            if inner["verdict"] != "temperror":
+            chain = tuple(ctx.get("_spf_chain") or ())
+            if term["value"] in chain:
+                result["verdict"] = "temperror"
+                result["stage"] = "match"
+                result["reason"] = "include_loop"
+                return result
+            inner_ctx = dict(ctx, domain=term["value"], _spf_chain=chain + (term["value"],))
+            inner = evaluate(nested, inner_ctx)
+            if inner["verdict"] == "pass":
+                # Only a pass from the included record makes the include match;
+                # fail, softfail and neutral simply continue to the next term.
                 return _settle(result, term, "include:" + term["value"])
             if inner["verdict"] == "temperror":
+                # A temporary DNS/evaluation error in the target propagates.
                 result["verdict"] = "temperror"
                 result["stage"] = "match"
                 result["reason"] = "include_error"
